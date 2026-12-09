@@ -1,11 +1,15 @@
 {
-  "format_version": 1,
+  "format_version": 2,
   "metadata": {
     "note": "Illustrative partial example only — DO NOT apply directly to your GPU. Always generate and validate curves from your own GPU's base curve."
   },
   "gpus": {
-    "01": {
+    "GPU-00000000-0000-0000-0000-000000000000": {
+      "gpu_index": 0,
+      "uuid": "GPU-00000000-0000-0000-0000-000000000000",
+      "pci_bus": "00000000:01:00.0",
       "bus_id": 1,
+      "name": "NVIDIA GeForce RTX 4080 SUPER",
       "offsets_khz": {
         "0": 0,
         "1": 0,

@@ -8,7 +8,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from nv_vfbench.cli import load_snapshot, parse_bus_selector, serialize_snapshot
+from nv_vfbench.cli import load_snapshot, match_snapshot_entries, serialize_snapshot
 from nv_vfbench.curve import (
     ShiftSpec,
     ShoulderSpec,
@@ -18,6 +18,7 @@ from nv_vfbench.curve import (
     nudge_voltage_band,
     validate_offsets,
 )
+from nv_vfbench.devices import GpuInfo, parse_pci_bus_id, resolve_gpu_selectors
 from nv_vfbench.nvapi import (
     ControlPoint,
     GpuCurveState,
@@ -37,9 +38,8 @@ def make_synthetic_curve(bus_id: int = 1, count: int = 127) -> GpuCurveState:
     """Create a realistic 127-point synthetic V/F curve from 685 mV to 1105 mV."""
     points = []
     for i in range(count):
-        # ~3.33 mV per step, monotonic clock rising in 15 MHz bins
         uv = 685_000 + i * 3_333
-        base_khz = 1_500_000 + (i * 10 // 10) * 15_000
+        base_khz = 1_500_000 + i * 15_000
         points.append(
             VfPoint(
                 index=i,
@@ -55,6 +55,27 @@ def make_synthetic_curve(bus_id: int = 1, count: int = 127) -> GpuCurveState:
     return GpuCurveState(bus_id=bus_id, base_supported=True, points=points)
 
 
+def make_mock_gpus() -> list[GpuInfo]:
+    return [
+        GpuInfo(
+            index=0,
+            bus_id=0x01,
+            pci_bus="00000000:01:00.0",
+            uuid="GPU-11111111-2222-3333-4444-555555555555",
+            name="Mock RTX 4080 SUPER",
+            handle=1001,
+        ),
+        GpuInfo(
+            index=1,
+            bus_id=0x81,
+            pci_bus="00000000:81:00.0",
+            uuid="GPU-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+            name="Mock RTX 4080 SUPER",
+            handle=1002,
+        ),
+    ]
+
+
 class TestStructABI(unittest.TestCase):
     """Verify ctypes struct sizes match the verified NVAPI Linux ABI layout."""
 
@@ -67,7 +88,6 @@ class TestStructABI(unittest.TestCase):
         self.assertEqual(c.sizeof(StatusPoint), 4 + 4 + 4 + 40 + 40 + 256)
         self.assertEqual(c.sizeof(ControlPoint), 4 + 16 + 4 + 12)
         self.assertEqual(c.sizeof(VfPointsControl), 4 + 32 + 32 + 255 * 36)
-        # Ensure Status struct packs cleanly with 4-byte alignment after u8[65]
         self.assertGreater(c.sizeof(VfPointsStatus), 255 * c.sizeof(StatusPoint))
 
 
@@ -78,7 +98,6 @@ class TestCurveAlgorithms(unittest.TestCase):
     def test_voltage_shift_tapers_to_zero_and_is_monotonic(self) -> None:
         offsets = compute_voltage_shift_offsets(self.state, ShiftSpec(shift_mv=25.0))
         self.assertEqual(len(offsets), len(self.state.points))
-        # Points below 760 mV and above 1040 mV must remain 0
         for p in self.state.points:
             if p.base_uv <= 760_000 or p.base_uv >= 1_040_000:
                 self.assertEqual(offsets[p.index], 0)
@@ -97,7 +116,6 @@ class TestCurveAlgorithms(unittest.TestCase):
         lifted = apply_shoulder(self.state, base, shoulder)
         validate_offsets(self.state.points, lifted)
         self.assertGreater(max(lifted.values()), max(base.values()))
-        # Points inside flat region should be lifted by roughly +60 MHz
         mid_points = [p for p in self.state.points if 880_000 <= p.base_uv <= 920_000]
         self.assertTrue(all(lifted[p.index] >= base[p.index] + 60_000 for p in mid_points))
 
@@ -130,7 +148,113 @@ class TestCurveAlgorithms(unittest.TestCase):
             validate_offsets(self.state.points, offsets)
 
 
-class TestAtomicApplyAndSnapshots(unittest.TestCase):
+class TestSelectorsAndUuidSnapshots(unittest.TestCase):
+    def setUp(self) -> None:
+        self.gpus = make_mock_gpus()
+
+    def test_selector_index_vs_pci_has_no_ambiguity(self) -> None:
+        # "1" MUST resolve to GPU 1 (bus 0x81), NOT GPU 0 (bus 0x01)
+        g1 = resolve_gpu_selectors(self.gpus, ["1"])
+        self.assertEqual([g.index for g in g1], [1])
+        self.assertEqual(g1[0].bus_id, 0x81)
+
+        g0 = resolve_gpu_selectors(self.gpus, ["gpu0"])
+        self.assertEqual([g.index for g in g0], [0])
+
+        by_uuid = resolve_gpu_selectors(self.gpus, ["GPU-aaaaaaaa"])
+        self.assertEqual([g.index for g in by_uuid], [1])
+
+        by_pci = resolve_gpu_selectors(self.gpus, ["01:00.0", "0x81"])
+        self.assertEqual([g.index for g in by_pci], [0, 1])
+
+    def test_uuid_binding_survives_pci_slot_swap(self) -> None:
+        offsets_0 = {0: 0, 50: 15_000}
+        offsets_1 = {0: 0, 50: 45_000}
+        payload = serialize_snapshot([(self.gpus[0], offsets_0), (self.gpus[1], offsets_1)])
+
+        # Simulate physically swapping the two cards between PCIe slots 01 and 81
+        swapped_gpus = [
+            GpuInfo(
+                index=0,
+                bus_id=0x01,
+                pci_bus="00000000:01:00.0",
+                uuid=self.gpus[1].uuid,  # Former GPU 1 is now in slot 01!
+                name=self.gpus[1].name,
+                handle=2001,
+            ),
+            GpuInfo(
+                index=1,
+                bus_id=0x81,
+                pci_bus="00000000:81:00.0",
+                uuid=self.gpus[0].uuid,  # Former GPU 0 is now in slot 81!
+                name=self.gpus[0].name,
+                handle=2002,
+            ),
+        ]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "v2.json"
+            p.write_text(json.dumps(payload), encoding="utf-8")
+            entries = load_snapshot(p)
+
+        matched = match_snapshot_entries(entries, swapped_gpus, match_by="auto")
+        # Slot 01 now holds former GPU 1 -> MUST receive offsets_1 (+45 MHz)
+        self.assertEqual(matched[0x01].offsets_khz, offsets_1)
+        # Slot 81 now holds former GPU 0 -> MUST receive offsets_0 (+15 MHz)
+        self.assertEqual(matched[0x81].offsets_khz, offsets_0)
+
+    def test_uuid_mismatch_refuses_to_apply_by_default(self) -> None:
+        payload = serialize_snapshot([(self.gpus[0], {0: 0, 50: 15_000})])
+        different_gpu = [
+            GpuInfo(
+                index=0,
+                bus_id=0x01,
+                pci_bus="00000000:01:00.0",
+                uuid="GPU-99999999-9999-9999-9999-999999999999",
+                name="Replacement Card",
+                handle=3001,
+            )
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "v2.json"
+            p.write_text(json.dumps(payload), encoding="utf-8")
+            entries = load_snapshot(p)
+
+        with self.assertRaises(ValueError):
+            match_snapshot_entries(entries, different_gpu, match_by="auto")
+
+        # Explicit opt-in --match-by pci succeeds when user intentionally migrates profile
+        override = match_snapshot_entries(entries, different_gpu, match_by="pci")
+        self.assertEqual(override[0x01].offsets_khz, {0: 0, 50: 15_000})
+
+    def test_legacy_v1_and_raw_snapshot_compatibility(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            p_v1 = Path(tmp) / "v1.json"
+            p_v1.write_text(
+                json.dumps(
+                    {
+                        "format_version": 1,
+                        "gpus": {
+                            "01": {"bus_id": 1, "offsets_khz": {"0": 0, "50": 15000}},
+                            "81": {"bus_id": 129, "offsets_khz": {"0": 0, "50": 30000}},
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            matched_v1 = match_snapshot_entries(load_snapshot(p_v1), self.gpus)
+            self.assertEqual(matched_v1[0x01].offsets_khz, {0: 0, 50: 15000})
+            self.assertEqual(matched_v1[0x81].offsets_khz, {0: 0, 50: 30000})
+
+            p_raw = Path(tmp) / "raw.json"
+            p_raw.write_text(
+                json.dumps({"1": {"0": 0, "50": 15000}, "129": {"0": 0, "50": 30000}}),
+                encoding="utf-8",
+            )
+            matched_raw = match_snapshot_entries(load_snapshot(p_raw), self.gpus)
+            self.assertEqual(matched_raw[0x01].offsets_khz, {0: 0, 50: 15000})
+            self.assertEqual(matched_raw[0x81].offsets_khz, {0: 0, 50: 30000})
+
     def test_atomic_apply_rolls_back_on_second_gpu_failure(self) -> None:
         live = {1: {0: 0, 1: 0}, 0x81: {0: 0, 1: 0}}
         target_1 = {0: 0, 1: 15_000}
@@ -138,7 +262,7 @@ class TestAtomicApplyAndSnapshots(unittest.TestCase):
 
         def flaky_writer(bus_id: int, offsets: dict) -> None:
             if bus_id == 0x81 and offsets == target_81:
-                raise RuntimeError("simulated readback mismatch on GPU 81")
+                raise RuntimeError("simulated readback mismatch on GPU 1")
             live[bus_id] = dict(offsets)
 
         with self.assertRaises(RuntimeError):
@@ -147,29 +271,14 @@ class TestAtomicApplyAndSnapshots(unittest.TestCase):
                 flaky_writer,
             )
 
-        # GPU 1 must have been rolled back to its original offsets
         self.assertEqual(live[1], {0: 0, 1: 0})
         self.assertEqual(live[0x81], {0: 0, 1: 0})
 
-    def test_snapshot_round_trip_and_legacy_format(self) -> None:
-        curves = {1: {0: 0, 50: 15_000}, 0x81: {0: 0, 50: 30_000}}
-        payload = serialize_snapshot(curves, metadata={"note": "test"})
-        with tempfile.TemporaryDirectory() as tmp:
-            p_v1 = Path(tmp) / "v1.json"
-            p_v1.write_text(json.dumps(payload), encoding="utf-8")
-            self.assertEqual(load_snapshot(p_v1), curves)
-
-            p_legacy = Path(tmp) / "legacy.json"
-            legacy = {"1": {"0": 0, "50": 15000}, "129": {"0": 0, "50": 30000}}
-            p_legacy.write_text(json.dumps(legacy), encoding="utf-8")
-            self.assertEqual(load_snapshot(p_legacy), curves)
-
-    def test_parse_bus_selector(self) -> None:
-        self.assertEqual(parse_bus_selector("01"), 1)
-        self.assertEqual(parse_bus_selector("81"), 0x81)
-        self.assertEqual(parse_bus_selector("0x81"), 0x81)
-        self.assertEqual(parse_bus_selector("00000000:81:00.0"), 0x81)
-        self.assertEqual(parse_bus_selector("0000:01:00.0"), 1)
+    def test_parse_pci_bus_id(self) -> None:
+        self.assertEqual(parse_pci_bus_id("01:00.0"), 1)
+        self.assertEqual(parse_pci_bus_id("81:00.0"), 0x81)
+        self.assertEqual(parse_pci_bus_id("0x81"), 0x81)
+        self.assertEqual(parse_pci_bus_id("00000000:81:00.0"), 0x81)
 
 
 if __name__ == "__main__":

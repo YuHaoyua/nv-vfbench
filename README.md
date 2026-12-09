@@ -4,7 +4,7 @@
 
 - **零第三方依赖**：纯 Python 标准库 + `ctypes`，直接调用驱动自带的 `libnvidia-api.so.1`，无需桌面环境、无需 Web 服务。
 - **参数化曲线塑形**：支持基于出厂基准曲线的平滑电压左移插值、局部梯形“肩部”抬升、指定电压区间局部回退（针对 Xid 故障快速收敛），强制 15 MHz 步进对齐与曲线单调性校验。
-- **生产级安全写入**：支持 JSON 快照备份/恢复、写后逐点回读比对（Readback Verification）、多卡原子写入与失败自动回滚、标准 `systemd` 持久化模板。
+- **生产级安全写入**：支持 **GPU UUID 强绑定**的 JSON 快照（换插槽也不串卡）、写后逐点回读比对（Readback Verification）、多卡原子写入与失败自动回滚、标准 `systemd` 持久化模板。
 - **面向计算卡的确定性压测**：附带 CUDA 压测套件，覆盖 FP8 / FP16 / BF16 / TF32 / FP32 五种精度 8192³ GEMM 精确数值校验、原生 MMA/FMA 指令校验和满带宽 SplitMix64 显存校验，专门捕捉游戏烤机容易漏掉的静默计算错误（SDC）和 Xid 异常。
 - **进阶文档（突破 VBIOS 最低电压下限）**：想进一步在低功耗档压低最低电压？参见下方 [不刷写 EEPROM 降低 VMIN 的实现思路](#进阶不刷写-eeprom-降低-vmin-的实现思路) 与 [完整技术原理](docs/methodology.md#4-高阶原理如何在不刷写-eeprom-的情况下降低-vmin)。
 
@@ -27,6 +27,7 @@ nv-vfbench/
 ├── vfbench.py                   # CLI 主入口
 ├── nv_vfbench/
 │   ├── nvapi.py              # libnvidia-api.so.1 ctypes 封装（逐点读写 + 电压查询 + 回读校验）
+│   ├── devices.py            # nvidia-smi 序号 / GPU UUID / PCI 槽位联合识别与选择器
 │   ├── curve.py              # 曲线生成（电压左移、梯形肩部、局部回退、单调性检查、多卡回滚）
 │   └── cli.py                # 子命令实现（list/dump/snapshot/plan/nudge/apply/verify/reset）
 ├── bench/
@@ -50,28 +51,30 @@ nv-vfbench/
 ### 1. 查看当前显卡与 V/F 曲线（只读）
 
 ```bash
-# 查看检测到的 GPU、实时核心电压及当前偏移摘要
+# 查看检测到的 GPU（含 nvidia-smi 序号、PCI 槽位、硬件 UUID、实时电压与当前偏移）
 python3 vfbench.py list
 
-# 导出 800~1000 mV 区间内的逐点基准与当前曲线
-python3 vfbench.py dump --min-mv 800 --max-mv 1000
+# 导出 GPU 0 在 800~1000 mV 区间内的逐点基准与当前曲线
+python3 vfbench.py dump --gpu 0 --min-mv 800 --max-mv 1000
 
-# 备份当前曲线快照（写操作前建议先备份）
+# 备份当前曲线快照（自动绑定各卡硬件 UUID，写操作前建议先备份）
 python3 vfbench.py snapshot -o baseline.json
 ```
 
+> `--gpu` 支持三种无歧义写法：`nvidia-smi` 编号（如 `0`、`1`、`gpu0`）、GPU UUID 或唯一前缀（如 `GPU-12345678`）、显式 PCI 槽位（如 `81:00.0`、`0x81`），或 `all`。
+
 ### 2. 参数化生成候选曲线（Dry-Run，不修改硬件）
 
-例如，对 PCI 总线 `01` 生成一个 `shift=25 mV` 的平滑电压左移曲线（在 760–1040 mV 区间自动平滑淡入淡出）：
+例如，对 `GPU 0` 生成一个 `shift=25 mV` 的平滑电压左移曲线（在 760–1040 mV 区间自动平滑淡入淡出）：
 
 ```bash
-python3 vfbench.py plan --gpu 01 --shift-mv 25 -o candidate.json
+python3 vfbench.py plan --gpu 0 --shift-mv 25 -o candidate.json
 ```
 
 也可以在平滑偏移基础上叠加局部梯形“肩部”抬升（例如在 880–920 mV 区间额外抬升 +60 MHz，向 850 / 975 mV 平滑收回）：
 
 ```bash
-python3 vfbench.py plan --gpu 01 --shift-mv 25 \
+python3 vfbench.py plan --gpu 0 --shift-mv 25 \
   --shoulder 60 850 880 920 975 \
   -o candidate-shoulder.json
 ```
@@ -79,7 +82,7 @@ python3 vfbench.py plan --gpu 01 --shift-mv 25 \
 ### 3. 写入、验证与归零（需要 root 权限）
 
 ```bash
-# 开启持久化模式后应用曲线（自动逐点回读校验，多卡失败自动回滚）
+# 开启持久化模式后应用曲线（默认按 GPU UUID 严格匹配物理卡，写后回读校验，多卡失败自动回滚）
 sudo nvidia-smi -pm 1
 sudo python3 vfbench.py apply candidate.json
 
@@ -89,6 +92,8 @@ sudo python3 vfbench.py verify candidate.json
 # 一键恢复所有偏移为 0 MHz
 sudo python3 vfbench.py reset
 ```
+
+> 快照中带有 `uuid` 时，`apply` / `verify` 默认强制按硬件 UUID 精确匹配，防止物理换插槽或增减显卡后把 A 卡曲线误刷到 B 卡；如确实需要将旧配置迁移到新卡，可显式传入 `--match-by pci` 或 `--match-by index`。
 
 ### 4. 编译并运行确定性稳定性压测
 
@@ -106,12 +111,12 @@ python3 bench/run_stability.py \
 
 ### 5. 如果某电压段出现不稳定 / Xid 报错：局部精确回退
 
-无需推倒重来。比如 GPU `81` 在 860–1025 mV 区间偶发 Xid 13，可仅对该区间统一下调 15 MHz 并保持曲线单调：
+无需推倒重来。比如 `GPU 1` 在 860–1025 mV 区间偶发 Xid 13，可仅对该区间统一下调 15 MHz 并保持曲线单调：
 
 ```bash
 python3 vfbench.py nudge \
   -i candidate.json -o candidate-retuned.json \
-  --gpu 81 --low-mv 860 --high-mv 1025 --delta-mhz -15
+  --gpu 1 --low-mv 860 --high-mv 1025 --delta-mhz -15
 
 sudo python3 vfbench.py apply candidate-retuned.json
 ```
