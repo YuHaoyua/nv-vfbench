@@ -6,6 +6,7 @@
 - **参数化曲线塑形**：支持基于出厂基准曲线的平滑电压左移插值、局部梯形“肩部”抬升、指定电压区间局部回退（针对 Xid 故障快速收敛），强制 15 MHz 步进对齐与曲线单调性校验。
 - **生产级安全写入**：支持 JSON 快照备份/恢复、写后逐点回读比对（Readback Verification）、多卡原子写入与失败自动回滚、标准 `systemd` 持久化模板。
 - **面向计算卡的确定性压测**：附带 CUDA 压测套件，覆盖 FP8 / FP16 / BF16 / TF32 / FP32 五种精度 8192³ GEMM 精确数值校验、原生 MMA/FMA 指令校验和满带宽 SplitMix64 显存校验，专门捕捉游戏烤机容易漏掉的静默计算错误（SDC）和 Xid 异常。
+- **进阶文档（突破 VBIOS 最低电压下限）**：想进一步在低功耗档压低最低电压？参见下方 [不刷写 EEPROM 降低 VMIN 的实现思路](#进阶不刷写-eeprom-降低-vmin-的实现思路) 与 [完整技术原理](docs/methodology.md#4-高阶原理如何在不刷写-eeprom-的情况下降低-vmin)。
 
 ---
 
@@ -116,6 +117,19 @@ sudo python3 vfbench.py apply candidate-retuned.json
 ```
 
 开机持久化部署请参考 [systemd/README.md](systemd/README.md)。
+
+---
+
+## 进阶：不刷写 EEPROM 降低 VMIN 的实现思路
+
+仅靠用户态 NVAPI 逐点调优无法让显卡运行在低于原厂 VBIOS 最低电压（VMIN）的频点。如果你希望在低功耗上限（如 275 W / 300 W）下进一步释放低压段能效，同时又不想冒险硬刷显卡 EEPROM，本机采用的**纯内存注入两步法**核心思路如下：
+
+1. **离线修改 VBIOS VMIN 表**：从 PCI BAR0 只读导出原始 VBIOS 镜像，使用社区开源的 VBIOS 编辑工具调整其中的 VMIN 电压下限表项并重算校验和（单纯调整 VMIN 通常仅改动极少数字节）。
+2. **在闭源 Legacy RM 中内存劫持 VBIOS 入口**：加载闭源专有驱动并关闭 GSP 固件（`NVreg_EnableGpuFirmware=0`），在 Linux 胶水层识别目标显卡并在编译链接阶段重定向 RM 内部 VBIOS 读取调用点，命中目标卡时传入内存中的修改版镜像。
+
+> 📖 **完整技术细节、前提条件与风险边界**：👉 **[docs/methodology.md — 高阶原理：如何在不刷写 EEPROM 的情况下降低 VMIN](docs/methodology.md#4-高阶原理如何在不刷写-eeprom-的情况下降低-vmin)**
+>
+> **注意**：该方法仅适用于支持 Legacy RM 的闭源驱动（RTX 40 系及以前，不适用于强制 GSP 的 RTX 50 系或开源内核模块），且强绑定具体驱动版本。出于合规与安全考虑，本开源仓库**仅公开技术思路，不包含任何专有 VBIOS ROM 或闭源驱动补丁**。
 
 ---
 
