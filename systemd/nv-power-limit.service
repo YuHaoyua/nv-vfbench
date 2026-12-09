@@ -1,0 +1,14 @@
+[Unit]
+Description=Set NVIDIA GPU power limit after V/F curve application
+After=nv-vf-apply.service
+Wants=nv-vf-apply.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+# Example: cap all GPUs to 275 W (replace with per-GPU `-i <pci-id>` flags if needed)
+ExecStart=/usr/bin/nvidia-smi -pl 275
+TimeoutStartSec=30s
+
+[Install]
+WantedBy=multi-user.target

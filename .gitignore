@@ -1,0 +1,17 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+dist/
+build/
+
+# Compiled CUDA / C binaries
+bench/matmul_verify
+bench/throughput_verify
+bench/vram_verify
+
+# Local snapshots and test logs
+*.log
+*.tsv
+results/
+local-*.json

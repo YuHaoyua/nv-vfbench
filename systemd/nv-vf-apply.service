@@ -1,0 +1,16 @@
+[Unit]
+Description=Apply verified NVIDIA per-point V/F curve snapshot
+Wants=nvidia-persistenced.service
+After=nvidia-persistenced.service systemd-udev-trigger.service
+Before=display-manager.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStartPre=/usr/bin/nvidia-smi -pm 1
+ExecStart=/usr/bin/python3 /opt/nv-vfbench/vfbench.py apply --require-clean /etc/nv-vfbench/curve.json
+ExecStop=/usr/bin/python3 /opt/nv-vfbench/vfbench.py reset
+TimeoutStartSec=45s
+
+[Install]
+WantedBy=multi-user.target

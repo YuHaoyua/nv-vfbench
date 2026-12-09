@@ -1,0 +1,21 @@
+{
+  "format_version": 1,
+  "metadata": {
+    "note": "Illustrative partial example only — DO NOT apply directly to your GPU. Always generate and validate curves from your own GPU's base curve."
+  },
+  "gpus": {
+    "01": {
+      "bus_id": 1,
+      "offsets_khz": {
+        "0": 0,
+        "1": 0,
+        "50": 15000,
+        "51": 30000,
+        "52": 30000,
+        "53": 60000,
+        "54": 60000,
+        "55": 75000
+      }
+    }
+  }
+}
